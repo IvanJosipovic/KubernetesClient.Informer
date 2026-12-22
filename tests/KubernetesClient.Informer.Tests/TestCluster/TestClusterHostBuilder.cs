@@ -15,7 +15,7 @@ namespace KubernetesClient.Informer.Tests.TestCluster;
 
 public class TestClusterHostBuilder
 {
-    private readonly IHostBuilder _hostBuilder = new HostBuilder();
+    private readonly HostBuilder _hostBuilder = new();
 
     public ITestClusterHost Build()
     {
@@ -77,9 +77,11 @@ public class TestClusterHostBuilder
 
         var clientConfiguration = KubernetesClientConfiguration.BuildConfigFromConfigObject(kubeConfig);
 
-        var client = new k8s.Kubernetes(clientConfiguration);
-
-        return new TestClusterHost(host, kubeConfig, client);
+        var requestHandler = new TestClusterRequestHandler();
+        var client = new k8s.Kubernetes(clientConfiguration, requestHandler);
+        var testClusterHost = new TestClusterHost(host, kubeConfig, client);
+        requestHandler.Cluster = testClusterHost.Cluster;
+        return testClusterHost;
     }
 
     public TestClusterHostBuilder UseInitialResources(params IKubernetesObject<V1ObjectMeta>[] resources)
@@ -118,8 +120,10 @@ public class TestClusterHostBuilder
     {
         using var socket = new Socket(SocketType.Stream, ProtocolType.Tcp);
         socket.Bind(new IPEndPoint(IPAddress.Any, 0));
-        return ((IPEndPoint)socket.LocalEndPoint).Port;
+        return socket.LocalEndPoint is IPEndPoint endpoint
+            ? endpoint.Port
+            : throw new InvalidOperationException("The socket has no local endpoint.");
     }
 
-    public string ServerUrl { get; set; }
+    public string ServerUrl { get; set; } = string.Empty;
 }
