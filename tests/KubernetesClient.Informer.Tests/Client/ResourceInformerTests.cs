@@ -26,6 +26,18 @@ namespace KubernetesClient.Informer.Client.Tests;
 public class ResourceInformerTests
 {
     [Fact]
+    public void NamespaceReturnsConfiguredNamespaceThroughInterface()
+    {
+        using var informer = new ResourceInformer<V1Pod>(
+            new Mock<IKubernetes>().Object,
+            new Mock<IHostApplicationLifetime>().Object,
+            NullLogger<ResourceInformer<V1Pod>>.Instance,
+            @namespace: "test-namespace");
+
+        Assert.Equal("test-namespace", ((IResourceInformer)informer).Namespace);
+    }
+
+    [Fact]
     public void ConstructorUsesSpecifiedNamesOrResourceNamesWhenNamesAreNull()
     {
         var specifiedNames = new GroupApiVersionKind("custom.example.com", "v1", "CustomResource", "customresources");

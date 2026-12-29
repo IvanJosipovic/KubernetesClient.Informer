@@ -63,6 +63,15 @@ public interface IResourceInformer<TResource> : IHostedService, IResourceInforme
 public interface IResourceInformer
 {
     /// <summary>
+    /// Gets the namespace this informer is scoped to, or <see langword="null"/> if it watches all namespaces.
+    /// </summary>
+    [System.Diagnostics.CodeAnalysis.SuppressMessage(
+        "Naming",
+        "CA1716:Identifiers should not match keywords",
+        Justification = "Namespace is the Kubernetes concept exposed by this property.")]
+    string? Namespace => null;
+
+    /// <summary>
     /// Gets the current lifecycle state of the informer.
     /// </summary>
     ResourceInformerStatus Status { get; }
