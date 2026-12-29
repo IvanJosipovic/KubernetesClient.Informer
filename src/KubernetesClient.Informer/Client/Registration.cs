@@ -24,12 +24,15 @@ public partial class ResourceInformer<TResource> where TResource : class, IKuber
             SingleWriter = false,
         });
         private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private readonly TaskCompletionSource _initialDelivery = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly bool _waitForInformerSync;
         private int _disposedValue;
         private int _queuedCount;
 
-        private readonly record struct Notification(WatchEventType? EventType, TResource? Resource, bool IsReadyMarker, bool IsInitial);
+        private readonly record struct Notification(
+            WatchEventType? EventType,
+            TResource? Resource,
+            TaskCompletionSource? DeliveryBarrier,
+            bool IsInitial);
 
         public Registration(ResourceInformer<TResource> resourceInformer, ResourceInformerCallback<TResource> callback, bool waitForInformerSync)
         {
@@ -46,7 +49,6 @@ public partial class ResourceInformer<TResource> where TResource : class, IKuber
 
         public ResourceInformer<TResource> ResourceInformer { get; }
         public ResourceInformerCallback<TResource> Callback { get; }
-        internal Task InitialDeliveryTask => _initialDelivery.Task;
 
         internal void Start()
         {
@@ -68,17 +70,29 @@ public partial class ResourceInformer<TResource> where TResource : class, IKuber
                 return;
             }
 
-            if (!_notifications.Writer.TryWrite(new Notification(eventType, resource, IsReadyMarker: false, IsInitial: false)))
+            if (!_notifications.Writer.TryWrite(new Notification(eventType, resource, DeliveryBarrier: null, IsInitial: false)))
             {
                 Interlocked.Decrement(ref _queuedCount);
             }
         }
 
         internal void EnqueueInitial(WatchEventType eventType, TResource resource)
-            => _notifications.Writer.TryWrite(new Notification(eventType, resource, IsReadyMarker: false, IsInitial: true));
+            => _notifications.Writer.TryWrite(new Notification(eventType, resource, DeliveryBarrier: null, IsInitial: true));
 
-        internal void EnqueueReady()
-            => _notifications.Writer.TryWrite(new Notification(EventType: null, Resource: null, IsReadyMarker: true, IsInitial: false));
+        internal Task EnqueueReady()
+        {
+            var deliveryBarrier = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!_notifications.Writer.TryWrite(new Notification(
+                EventType: null,
+                Resource: null,
+                deliveryBarrier,
+                IsInitial: false)))
+            {
+                deliveryBarrier.TrySetResult();
+            }
+
+            return deliveryBarrier.Task;
+        }
 
         internal void Complete()
         {
@@ -92,10 +106,10 @@ public partial class ResourceInformer<TResource> where TResource : class, IKuber
             {
                 await foreach (var notification in _notifications.Reader.ReadAllAsync().ConfigureAwait(false))
                 {
-                    if (notification.IsReadyMarker)
+                    if (notification.DeliveryBarrier is { } deliveryBarrier)
                     {
                         _ready.TrySetResult();
-                        _initialDelivery.TrySetResult();
+                        deliveryBarrier.TrySetResult();
                         continue;
                     }
 
@@ -110,9 +124,13 @@ public partial class ResourceInformer<TResource> where TResource : class, IKuber
                         Dispose();
                         ResourceInformer.ReportCallbackFailure(error);
                         _ready.TrySetException(error);
-                        _initialDelivery.TrySetResult();
-                        while (_notifications.Reader.TryRead(out _))
+                        while (_notifications.Reader.TryRead(out var remaining))
                         {
+                            remaining.DeliveryBarrier?.TrySetResult();
+                            if (!remaining.IsInitial && remaining.EventType is not null)
+                            {
+                                Interlocked.Decrement(ref _queuedCount);
+                            }
                         }
 
                         return;
@@ -130,13 +148,11 @@ public partial class ResourceInformer<TResource> where TResource : class, IKuber
             {
                 ResourceInformer.ReportCallbackFailure(error);
                 _ready.TrySetException(error);
-                _initialDelivery.TrySetResult();
                 Dispose();
             }
             finally
             {
                 _ready.TrySetResult();
-                _initialDelivery.TrySetResult();
             }
         }
 
@@ -144,7 +160,12 @@ public partial class ResourceInformer<TResource> where TResource : class, IKuber
         {
             if (_waitForInformerSync)
             {
-                await ResourceInformer.ReadyAsync(cancellationToken).ConfigureAwait(false);
+                var localReady = _ready.Task.WaitAsync(cancellationToken);
+                var informerReady = ResourceInformer.ReadyAsync(cancellationToken);
+                var firstCompleted = await Task.WhenAny(localReady, informerReady).ConfigureAwait(false);
+                await firstCompleted.ConfigureAwait(false);
+                await Task.WhenAll(localReady, informerReady).ConfigureAwait(false);
+                return;
             }
 
             await _ready.Task.WaitAsync(cancellationToken).ConfigureAwait(false);

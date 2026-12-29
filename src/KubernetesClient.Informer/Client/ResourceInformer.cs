@@ -495,6 +495,7 @@ public partial class ResourceInformer<TResource> : BackgroundHostedService, INot
                         {
                             shouldSync = false;
                             firstSync = false;
+                            Status = ResourceInformerStatus.Running;
                             _ready.TrySetResult();
                         }, cancellationToken).ConfigureAwait(true);
                     }
@@ -508,6 +509,7 @@ public partial class ResourceInformer<TResource> : BackgroundHostedService, INot
 
                 if (firstSync)
                 {
+                    Status = ResourceInformerStatus.Running;
                     _ready.TrySetResult();
                     firstSync = false;
                 }
@@ -875,7 +877,7 @@ public partial class ResourceInformer<TResource> : BackgroundHostedService, INot
     // configuration problem and must fault the run instead of being retried indefinitely.
     private static bool IsTransientForRetry(Exception error)
         => error is IOException or SocketException or HttpRequestException or HttpOperationException
-            or KubernetesException or OperationCanceledException or ObjectDisposedException or TimeoutException;
+            or KubernetesException or ObjectDisposedException or TimeoutException;
 
     private string? GetListResourceVersion()
     {
@@ -1271,6 +1273,7 @@ public partial class ResourceInformer<TResource> : BackgroundHostedService, INot
         Activity? activity)
     {
         ImmutableList<Registration> registrations;
+        List<Task> deliveryTasks = [];
         lock (_sync)
         {
             var previousCache = _cache;
@@ -1302,11 +1305,11 @@ public partial class ResourceInformer<TResource> : BackgroundHostedService, INot
 
             foreach (var registration in registrations)
             {
-                registration.EnqueueReady();
+                deliveryTasks.Add(registration.EnqueueReady());
             }
         }
 
-        await Task.WhenAll(registrations.Select(registration => registration.InitialDeliveryTask)).ConfigureAwait(false);
+        await Task.WhenAll(deliveryTasks).ConfigureAwait(false);
         activity?.SetTag("k8s.informer.resource_count", nextCache.Count);
     }
 

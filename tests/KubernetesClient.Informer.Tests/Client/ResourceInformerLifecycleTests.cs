@@ -61,8 +61,8 @@ public class ResourceInformerLifecycleTests
         using var informer = CreateInformer();
         using var cancellation = new CancellationTokenSource();
         var runTask = informer.RunAsync(cancellation.Token);
-        informer.StartWatching();
         cancellation.Cancel();
+        informer.StartWatching();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => runTask.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
 

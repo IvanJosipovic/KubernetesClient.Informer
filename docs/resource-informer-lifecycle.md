@@ -61,7 +61,7 @@ Registrations can be added at any time. A registration added before the initial 
 
 ## Log levels and operational criticality
 
-List and watch request failures share EventId 104 (`ReceivedError`). The watch-stream error callback rethrows into the central handler, so one failure produces one retry log. The exception is attached to the log and the selected retry delay is included as structured context. Status failures continue to retry; severity does not change retry behavior.
+Retryable list and watch request failures share EventId 104 (`ReceivedError`). The watch-stream error callback rethrows into the central handler, so one failure produces one retry log. The exception is attached to the log and the selected retry delay is included as structured context. Non-retryable failures and unexpected exceptions bypass these retry handlers and are logged by the terminal handler with EventId 109. Status failures that are classified as retryable continue to retry; severity does not change retry behavior.
 
 | Level | Event | Operational meaning |
 |---|---|---|
@@ -72,7 +72,7 @@ List and watch request failures share EventId 104 (`ReceivedError`). The watch-s
 | **Information** | 104 `ReceivedError` for 410 / expired resource version | Expected recovery; the informer backs off and performs a full relist. |
 | **Information** | 105 `WatchingStopped` | `RunAsync` observed cancellation from its supplied token. |
 | **Warning** | 104 `ReceivedError` for transport errors, timeouts, 429, or 5xx | Transient failure is being retried; exception and retry delay are included. |
-| **Error** | 104 `ReceivedError` for other 4xx or unexpected failures | Actionable failure; non-retryable statuses and unexpected exception types fault the run. |
+| **Error** | 109 `WatchingFailed` for non-retryable 4xx or unexpected failures | Actionable terminal failure; these failures bypass EventId 104 and fault the run. |
 | **Warning / Error / Information** | 110 `WatchingRetryScheduled` | `RunInfinite` retries an exception that escaped `RunAsync`; severity reflects the same failure classification. |
 | **Error** | 109 `WatchingFailed` | `RunAsync` exits faulted. This is suppressed inside `RunInfinite` when EventId 110 will report and retry the exception. |
 | **Error** | 111 `CallbackFailed` | One event callback failed; only that registration is removed. |
