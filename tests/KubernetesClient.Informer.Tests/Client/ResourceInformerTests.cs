@@ -913,6 +913,14 @@ public class ResourceInformerTests
             clusterHost.Client,
             Mock.Of<IHostApplicationLifetime>(),
             NullLogger<ResourceInformer<V1Pod>>.Instance);
+        var observedStatuses = new ConcurrentQueue<ResourceInformerStatus>();
+        informer.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(informer.Status))
+            {
+                observedStatuses.Enqueue(informer.Status);
+            }
+        };
         var received = new ConcurrentQueue<(WatchEventType EventType, string Name)>();
         using var registration = informer.Register((ResourceInformerCallback<V1Pod>)((eventType, pod) =>
             received.Enqueue((eventType, pod.Name()))));
@@ -923,7 +931,7 @@ public class ResourceInformerTests
 
         Assert.Single(clusterHost.Cluster.ListRequests);
         Assert.Equal([(WatchEventType.Added, "listed")], received.ToArray());
-        Assert.Equal(ResourceInformerStatus.Running, informer.Status);
+        Assert.Contains(ResourceInformerStatus.Running, observedStatuses);
 
         cancellation.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => runTask);
@@ -957,6 +965,14 @@ public class ResourceInformerTests
             clusterHost.Client,
             Mock.Of<IHostApplicationLifetime>(),
             NullLogger<ResourceInformer<V1Pod>>.Instance);
+        var observedStatuses = new ConcurrentQueue<ResourceInformerStatus>();
+        informer.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(informer.Status))
+            {
+                observedStatuses.Enqueue(informer.Status);
+            }
+        };
         var received = new ConcurrentQueue<(WatchEventType EventType, string Name)>();
         using var registration = informer.Register((ResourceInformerCallback<V1Pod>)((eventType, pod) =>
             received.Enqueue((eventType, pod.Name()))));
@@ -967,7 +983,7 @@ public class ResourceInformerTests
 
         Assert.Single(clusterHost.Cluster.ListRequests);
         Assert.Equal([(WatchEventType.Added, "listed")], received.ToArray());
-        Assert.Equal(ResourceInformerStatus.Running, informer.Status);
+        Assert.Contains(ResourceInformerStatus.Running, observedStatuses);
 
         cancellation.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => runTask);

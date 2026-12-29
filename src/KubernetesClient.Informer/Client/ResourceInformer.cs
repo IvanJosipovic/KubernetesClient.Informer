@@ -495,6 +495,7 @@ public partial class ResourceInformer<TResource> : BackgroundHostedService, INot
                         {
                             shouldSync = false;
                             firstSync = false;
+                            Status = ResourceInformerStatus.Running;
                             _ready.TrySetResult();
                         }, cancellationToken).ConfigureAwait(true);
                     }
@@ -508,6 +509,7 @@ public partial class ResourceInformer<TResource> : BackgroundHostedService, INot
 
                 if (firstSync)
                 {
+                    Status = ResourceInformerStatus.Running;
                     _ready.TrySetResult();
                     firstSync = false;
                 }
