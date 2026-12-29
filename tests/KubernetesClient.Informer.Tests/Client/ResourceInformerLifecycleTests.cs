@@ -2,13 +2,17 @@
 // The .NET Foundation licenses this file to you under the MIT license.
 
 using k8s;
+using k8s.Autorest;
 using k8s.Models;
+using System.Net;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using Xunit;
 using KubernetesClient.Informer.Common;
+using KubernetesClient.Informer.Tests.TestCluster;
+using KubernetesClient.Informer.Tests.TestCluster.Models;
 
 namespace KubernetesClient.Informer.Client.Tests;
 
@@ -204,6 +208,63 @@ public class ResourceInformerLifecycleTests
     }
 
     [Fact]
+    public async Task StopAsyncWaitsForInFlightCallbacks()
+    {
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var callbackStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCallback = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseWatchStream = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var clusterHost = new TestClusterHostBuilder().Build();
+        clusterHost.Cluster.WatchStreamGate = releaseWatchStream.Task;
+        clusterHost.Cluster.WatchEvents.Add(new WatchEvent
+        {
+            Type = "ADDED",
+            Resource = new ResourceObject
+            {
+                ApiVersion = "v1",
+                Kind = "Pod",
+                Metadata = new V1ObjectMeta
+                {
+                    Name = "live",
+                    NamespaceProperty = "default",
+                    ResourceVersion = "1",
+                },
+            },
+        });
+        await clusterHost.StartAsync(cancellation.Token);
+
+        using var informer = new ResourceInformer<V1Pod>(
+            clusterHost.Client,
+            Mock.Of<IHostApplicationLifetime>(),
+            NullLogger<ResourceInformer<V1Pod>>.Instance);
+        using var registration = informer.Register((ResourceInformerCallback<V1Pod>)((_, _) =>
+        {
+            callbackStarted.TrySetResult();
+            releaseCallback.Task.GetAwaiter().GetResult();
+        }));
+
+        await informer.StartAsync(cancellation.Token);
+        informer.StartWatching();
+        await registration.ReadyAsync(cancellation.Token).DefaultTimeout();
+        await callbackStarted.Task.WaitAsync(cancellation.Token).DefaultTimeout();
+
+        var stopTask = informer.StopAsync(cancellation.Token);
+        try
+        {
+            await Task.Delay(200, TestContext.Current.CancellationToken);
+            Assert.False(stopTask.IsCompleted);
+        }
+        finally
+        {
+            releaseCallback.TrySetResult();
+            releaseWatchStream.TrySetResult();
+        }
+
+        await stopTask.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        Assert.Equal(ResourceInformerStatus.Stopped, informer.Status);
+    }
+
+    [Fact]
     public async Task RunInfiniteDoesNotRetryWhenDependencyUsesAnotherCancellationToken()
     {
         using var cancellation = new CancellationTokenSource();
@@ -243,6 +304,104 @@ public class ResourceInformerLifecycleTests
         Assert.Equal(LogLevel.Error, retryLog.LogLevel);
         Assert.IsType<InvalidOperationException>(retryLog.Exception);
         Assert.DoesNotContain(logger.Entries, entry => entry.EventId.Id == 109 && entry.LogLevel == LogLevel.Error);
+    }
+
+    [Fact]
+    public async Task RunInfiniteContinuesAfterACompletedRun()
+    {
+        using var cancellation = new CancellationTokenSource();
+        using var informer = new NormallyCompletingInformer();
+
+        var runTask = informer.RunInfinite(cancellation.Token);
+        await informer.SecondRunStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        cancellation.Cancel();
+        await runTask.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        Assert.Equal(2, informer.RunCount);
+        Assert.Equal(ResourceInformerStatus.Stopped, informer.Status);
+    }
+
+    [Fact]
+    public async Task RunInfiniteRetriesTransientRunFailure()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var timeProvider = new TestTimeProvider();
+        using var informer = new TransientFailureOnceInformer(timeProvider);
+
+        var runTask = informer.RunInfinite(cancellation.Token);
+        await timeProvider.WaitForTimerCountAsync(1, cancellation.Token).DefaultTimeout();
+        timeProvider.FireTimer(0);
+        await informer.SecondRunStarted.Task.WaitAsync(cancellation.Token).DefaultTimeout();
+
+        cancellation.Cancel();
+        await runTask.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        Assert.Equal(2, informer.RunCount);
+        Assert.Equal(ResourceInformerStatus.Stopped, informer.Status);
+    }
+
+    [Fact]
+    public async Task RunInfiniteRetriesTransientHttpOperationFailure()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var timeProvider = new TestTimeProvider();
+        using var informer = new HttpOperationFailureOnceInformer(timeProvider);
+
+        var runTask = informer.RunInfinite(cancellation.Token);
+        await timeProvider.WaitForTimerCountAsync(1, cancellation.Token).DefaultTimeout();
+        timeProvider.FireTimer(0);
+        await informer.SecondRunStarted.Task.WaitAsync(cancellation.Token).DefaultTimeout();
+
+        cancellation.Cancel();
+        await runTask.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        Assert.Equal(2, informer.RunCount);
+        Assert.Equal(ResourceInformerStatus.Stopped, informer.Status);
+    }
+
+    [Fact]
+    public async Task RunInfiniteFaultsAfterThreeConsecutiveUnexpectedFailures()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var timeProvider = new TestTimeProvider();
+        using var informer = new AlwaysFailingInformer(timeProvider);
+
+        var runTask = informer.RunInfinite(cancellation.Token);
+        await timeProvider.WaitForTimerCountAsync(1, cancellation.Token).DefaultTimeout();
+        timeProvider.FireTimer(0);
+        await timeProvider.WaitForTimerCountAsync(2, cancellation.Token).DefaultTimeout();
+        timeProvider.FireTimer(1);
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => runTask.DefaultTimeout());
+        Assert.Equal("Persistent run failure.", error.Message);
+        Assert.Equal(3, informer.RunCount);
+        Assert.Equal(ResourceInformerStatus.Faulted, informer.Status);
+    }
+
+    [Fact]
+    public async Task RunInfiniteTreatsFailureAfterCallerCancellationAsAStop()
+    {
+        using var cancellation = new CancellationTokenSource();
+        using var informer = new CancellationFailureInformer();
+
+        var runTask = informer.RunInfinite(cancellation.Token);
+        await informer.RunStarted.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        cancellation.Cancel();
+
+        await runTask.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        Assert.Equal(ResourceInformerStatus.Stopped, informer.Status);
+    }
+
+    [Fact]
+    public async Task RunInfiniteRejectsDisposedInformer()
+    {
+        var informer = new CancellationAwareInformer();
+        informer.Dispose();
+
+        await Assert.ThrowsAsync<ObjectDisposedException>(
+            () => informer.RunInfinite(CancellationToken.None));
     }
 
     [Fact]
@@ -349,6 +508,145 @@ public class ResourceInformerLifecycleTests
 
             SecondRunStarted.TrySetResult();
             await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        }
+    }
+
+    private sealed class NormallyCompletingInformer : ResourceInformer<V1Pod>
+    {
+        private int _runCount;
+
+        public NormallyCompletingInformer()
+            : base(
+                new Mock<IKubernetes>().Object,
+                new Mock<IHostApplicationLifetime>().Object,
+                NullLogger<ResourceInformer<V1Pod>>.Instance)
+        {
+        }
+
+        public int RunCount => Volatile.Read(ref _runCount);
+
+        public TaskCompletionSource SecondRunStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async Task RunAsync(CancellationToken cancellationToken)
+        {
+            if (Interlocked.Increment(ref _runCount) == 1)
+            {
+                return;
+            }
+
+            SecondRunStarted.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        }
+    }
+
+    private sealed class TransientFailureOnceInformer : ResourceInformer<V1Pod>
+    {
+        private int _runCount;
+
+        public TransientFailureOnceInformer(TimeProvider timeProvider)
+            : base(
+                new Mock<IKubernetes>().Object,
+                new Mock<IHostApplicationLifetime>().Object,
+                NullLogger<ResourceInformer<V1Pod>>.Instance,
+                timeProvider: timeProvider)
+        {
+        }
+
+        public int RunCount => Volatile.Read(ref _runCount);
+
+        public TaskCompletionSource SecondRunStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async Task RunAsync(CancellationToken cancellationToken)
+        {
+            if (Interlocked.Increment(ref _runCount) == 1)
+            {
+                throw new HttpRequestException("Transient transport failure.");
+            }
+
+            SecondRunStarted.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        }
+    }
+
+    private sealed class HttpOperationFailureOnceInformer : ResourceInformer<V1Pod>
+    {
+        private int _runCount;
+
+        public HttpOperationFailureOnceInformer(TimeProvider timeProvider)
+            : base(
+                new Mock<IKubernetes>().Object,
+                new Mock<IHostApplicationLifetime>().Object,
+                NullLogger<ResourceInformer<V1Pod>>.Instance,
+                timeProvider: timeProvider)
+        {
+        }
+
+        public int RunCount => Volatile.Read(ref _runCount);
+
+        public TaskCompletionSource SecondRunStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async Task RunAsync(CancellationToken cancellationToken)
+        {
+            if (Interlocked.Increment(ref _runCount) == 1)
+            {
+                throw new HttpOperationException("Transient HTTP operation failure.")
+                {
+                    Response = new HttpResponseMessageWrapper(
+                        new HttpResponseMessage(HttpStatusCode.ServiceUnavailable),
+                        string.Empty),
+                };
+            }
+
+            SecondRunStarted.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+        }
+    }
+
+    private sealed class AlwaysFailingInformer : ResourceInformer<V1Pod>
+    {
+        private int _runCount;
+
+        public AlwaysFailingInformer(TimeProvider timeProvider)
+            : base(
+                new Mock<IKubernetes>().Object,
+                new Mock<IHostApplicationLifetime>().Object,
+                NullLogger<ResourceInformer<V1Pod>>.Instance,
+                timeProvider: timeProvider)
+        {
+        }
+
+        public int RunCount => Volatile.Read(ref _runCount);
+
+        public override Task RunAsync(CancellationToken cancellationToken)
+        {
+            Interlocked.Increment(ref _runCount);
+            throw new InvalidOperationException("Persistent run failure.");
+        }
+    }
+
+    private sealed class CancellationFailureInformer : ResourceInformer<V1Pod>
+    {
+        public CancellationFailureInformer()
+            : base(
+                new Mock<IKubernetes>().Object,
+                new Mock<IHostApplicationLifetime>().Object,
+                NullLogger<ResourceInformer<V1Pod>>.Instance)
+        {
+        }
+
+        public TaskCompletionSource RunStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        public override async Task RunAsync(CancellationToken cancellationToken)
+        {
+            RunStarted.TrySetResult();
+            try
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            }
+            catch (OperationCanceledException)
+            {
+                throw new InvalidOperationException("Cancellation exposed a shutdown failure.");
+            }
         }
     }
 

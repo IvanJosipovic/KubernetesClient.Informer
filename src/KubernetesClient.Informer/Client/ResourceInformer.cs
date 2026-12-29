@@ -88,7 +88,7 @@ public partial class ResourceInformer<TResource> : BackgroundHostedService, INot
     /// <param name="logger">The logger.</param>
     /// <param name="selector">A resource selector for (optionally) filtering the list of resources.</param>
     /// <param name="namespace">The Namespace to scope the informer.</param>
-    /// <param name="timeoutSeconds">The timeout in seconds for list and watch operations.</param>
+    /// <param name="timeoutSeconds">The non-negative timeout in seconds for list and watch operations.</param>
     /// <param name="resourceListLimit">The maximum number of resources to request in each list page.</param>
     /// <param name="groupApiVersionKind">The resource group, API version, kind, and plural name to use when accessing the Kubernetes API.</param>
     /// <param name="timeProvider">The time provider used for retry delays and watch timeouts.</param>
@@ -106,6 +106,13 @@ public partial class ResourceInformer<TResource> : BackgroundHostedService, INot
     {
         ArgumentNullException.ThrowIfNull(client);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(resourceListLimit);
+        if (timeoutSeconds < 0)
+        {
+            throw new ArgumentOutOfRangeException(
+                nameof(timeoutSeconds),
+                timeoutSeconds,
+                "The timeout must be zero or greater.");
+        }
 
         Client = client;
         _selector = selector;
@@ -252,7 +259,7 @@ public partial class ResourceInformer<TResource> : BackgroundHostedService, INot
                 // It is exempt from the live-event backlog limit so large caches are not truncated.
                 foreach (var resource in _cache.Values)
                 {
-                    registration.EnqueueInitial(WatchEventType.Added, resource);
+                    registration.EnqueueInitial(WatchEventType.Added, CloneResource(resource));
                 }
 
                 registration.EnqueueReady();
@@ -276,6 +283,31 @@ public partial class ResourceInformer<TResource> : BackgroundHostedService, INot
     public virtual async Task ReadyAsync(CancellationToken cancellationToken)
     {
         await _ready.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc/>
+    public override async Task StopAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await base.StopAsync(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            ImmutableList<Registration> registrations;
+            lock (_sync)
+            {
+                registrations = _registrations;
+                foreach (var registration in registrations)
+                {
+                    registration.Complete();
+                }
+            }
+
+            await Task.WhenAll(registrations.Select(registration => registration.Completion))
+                .WaitAsync(cancellationToken)
+                .ConfigureAwait(false);
+        }
     }
 
     /// <inheritdoc/>
@@ -869,7 +901,8 @@ public partial class ResourceInformer<TResource> : BackgroundHostedService, INot
         };
 
     private static bool IsRetryableStatusCode(int? statusCode)
-        => statusCode is (int)HttpStatusCode.Gone or (int)HttpStatusCode.TooManyRequests
+        => statusCode is (int)HttpStatusCode.Gone or (int)HttpStatusCode.RequestTimeout
+            or (int)HttpStatusCode.TooManyRequests
             || statusCode >= 500;
 
     // Only these failures are treated as transient by the list/watch loop. Everything else
@@ -877,7 +910,7 @@ public partial class ResourceInformer<TResource> : BackgroundHostedService, INot
     // configuration problem and must fault the run instead of being retried indefinitely.
     private static bool IsTransientForRetry(Exception error)
         => error is IOException or SocketException or HttpRequestException or HttpOperationException
-            or KubernetesException or ObjectDisposedException or TimeoutException;
+            or KubernetesException or TimeoutException;
 
     private string? GetListResourceVersion()
     {
@@ -1285,8 +1318,16 @@ public partial class ResourceInformer<TResource> : BackgroundHostedService, INot
 
             foreach (var item in initialItems)
             {
+                var key = NamespacedName.From(item);
                 // Existing cache entries are surfaced as modifications during a resync.
-                var eventType = previousCache.ContainsKey(NamespacedName.From(item))
+                if (previousCache.TryGetValue(key, out var previousItem)
+                    && previousItem.ResourceVersion() is { Length: > 0 } previousResourceVersion
+                    && item.ResourceVersion() == previousResourceVersion)
+                {
+                    continue;
+                }
+
+                var eventType = previousCache.ContainsKey(key)
                     ? WatchEventType.Modified
                     : WatchEventType.Added;
                 EnqueueInitialCallbacks(registrations, eventType, item);
@@ -1483,19 +1524,38 @@ public partial class ResourceInformer<TResource> : BackgroundHostedService, INot
 
     private static void EnqueueInitialCallbacks(ImmutableList<Registration> registrations, WatchEventType eventType, TResource resource)
     {
+        if (registrations.IsEmpty)
+        {
+            return;
+        }
+
+        var serializedResource = KubernetesJson.Serialize(resource);
         foreach (var registration in registrations)
         {
-            registration.EnqueueInitial(eventType, resource);
+            registration.EnqueueInitial(
+                eventType,
+                KubernetesJson.Deserialize<TResource>(serializedResource));
         }
     }
 
     private static void EnqueueRegistrationCallbacks(ImmutableList<Registration> registrations, WatchEventType eventType, TResource resource)
     {
+        if (registrations.IsEmpty)
+        {
+            return;
+        }
+
+        var serializedResource = KubernetesJson.Serialize(resource);
         foreach (var registration in registrations)
         {
-            registration.Enqueue(eventType, resource);
+            registration.Enqueue(
+                eventType,
+                KubernetesJson.Deserialize<TResource>(serializedResource));
         }
     }
+
+    private static TResource CloneResource(TResource resource)
+        => KubernetesJson.Deserialize<TResource>(KubernetesJson.Serialize(resource));
 
     private void ReportCallbackFailure(Exception error)
         => CallbackFailedLog(Logger, typeof(TResource).Name, error);

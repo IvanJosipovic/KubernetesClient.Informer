@@ -25,6 +25,7 @@ public partial class ResourceInformer<TResource> where TResource : class, IKuber
         });
         private readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly bool _waitForInformerSync;
+        private Task _processingTask = Task.CompletedTask;
         private int _disposedValue;
         private int _queuedCount;
 
@@ -52,8 +53,10 @@ public partial class ResourceInformer<TResource> where TResource : class, IKuber
 
         internal void Start()
         {
-            _ = Task.Run(ProcessNotificationsAsync);
+            _processingTask = Task.Run(ProcessNotificationsAsync);
         }
+
+        internal Task Completion => _processingTask;
 
         internal void Enqueue(WatchEventType eventType, TResource resource)
         {

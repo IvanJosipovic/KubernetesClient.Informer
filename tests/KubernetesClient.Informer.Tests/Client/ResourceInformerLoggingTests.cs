@@ -21,6 +21,7 @@ public class ResourceInformerLoggingTests
     [Theory]
     [InlineData((int)HttpStatusCode.ServiceUnavailable, "InternalError", LogLevel.Warning)]
     [InlineData((int)HttpStatusCode.TooManyRequests, "TooManyRequests", LogLevel.Warning)]
+    [InlineData((int)HttpStatusCode.RequestTimeout, "Timeout", LogLevel.Warning)]
     [InlineData((int)HttpStatusCode.Gone, "Expired", LogLevel.Information)]
     public async Task ListFailuresAreLoggedAtSeverityMatchingTheirImpact(
         int statusCode,

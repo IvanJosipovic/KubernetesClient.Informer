@@ -19,7 +19,8 @@ namespace KubernetesClient.Informer.Client;
 /// <param name="resource">The instance of the resource which was received.</param>
 /// <remarks>
 /// Callbacks are delivered asynchronously and sequentially for each registration; different registrations may be
-/// invoked concurrently. Keep them short and non-blocking. If a callback throws, the error is logged and that
+/// invoked concurrently. Each callback receives an isolated copy of the resource. Keep callbacks short and non-blocking.
+/// If a callback throws, the error is logged and that
 /// registration is removed; the informer and other registrations continue. A deletion caused by relisting supplies
 /// the last object observed by this informer, while a watch deletion supplies
 /// the object from the watch event. When a callback is registered after the initial list has completed, the current
