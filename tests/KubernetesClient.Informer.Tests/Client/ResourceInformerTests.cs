@@ -907,6 +907,7 @@ public class ResourceInformerTests
 
             return Task.FromResult<HttpResponseMessage?>(null);
         };
+        clusterHost.Cluster.WatchResponseGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously).Task;
         await clusterHost.StartAsync(cancellation.Token);
 
         using var informer = new ResourceInformer<V1Pod>(
@@ -928,6 +929,7 @@ public class ResourceInformerTests
         informer.StartWatching();
 
         await registration.ReadyAsync(cancellation.Token).DefaultTimeout();
+        await clusterHost.Cluster.WaitForWatchRequestAsync(1).WaitAsync(cancellation.Token).DefaultTimeout();
 
         Assert.Single(clusterHost.Cluster.ListRequests);
         Assert.Equal([(WatchEventType.Added, "listed")], received.ToArray());
@@ -959,6 +961,7 @@ public class ResourceInformerTests
 
             return Task.FromResult<HttpResponseMessage?>(null);
         };
+        clusterHost.Cluster.WatchResponseGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously).Task;
         await clusterHost.StartAsync(cancellation.Token);
 
         using var informer = new ResourceInformer<V1Pod>(
@@ -980,6 +983,7 @@ public class ResourceInformerTests
         informer.StartWatching();
 
         await registration.ReadyAsync(cancellation.Token).DefaultTimeout();
+        await clusterHost.Cluster.WaitForWatchRequestAsync(1).WaitAsync(cancellation.Token).DefaultTimeout();
 
         Assert.Single(clusterHost.Cluster.ListRequests);
         Assert.Equal([(WatchEventType.Added, "listed")], received.ToArray());
@@ -1359,6 +1363,98 @@ public class ResourceInformerTests
         catch (OperationCanceledException)
         {
         }
+    }
+
+    [Fact]
+    public async Task RelistWaitsForSnapshotDeliveryBeforeStartingTheNextWatch()
+    {
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var timeProvider = new TestTimeProvider();
+        var pod = new V1Pod
+        {
+            Metadata = new V1ObjectMeta
+            {
+                Name = "pod",
+                NamespaceProperty = "default",
+                ResourceVersion = "1",
+            },
+        };
+        var relistCallbackStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseRelistCallback = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var secondWatchRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var watchRequestCount = 0;
+        var listRequestCount = 0;
+        using var clusterHost = new TestClusterHostBuilder().Build();
+        clusterHost.Cluster.EnqueueListResponse(new ListResult
+        {
+            ResourceVersion = "1",
+            Items = [ResourceSerializers.Convert<ResourceObject>(pod)],
+        });
+        clusterHost.Cluster.EnqueueListResponse(new ListResult
+        {
+            ResourceVersion = "1",
+            Items = [ResourceSerializers.Convert<ResourceObject>(pod)],
+        });
+        clusterHost.Cluster.RequestHandler = (request, _) =>
+        {
+            var query = request.RequestUri!.Query;
+            if (query.Contains("sendInitialEvents=true", StringComparison.Ordinal))
+            {
+                return Task.FromResult<HttpResponseMessage?>(null);
+            }
+
+            if (query.Contains("watch=true", StringComparison.Ordinal))
+            {
+                if (Interlocked.Increment(ref watchRequestCount) == 2)
+                {
+                    secondWatchRequested.TrySetResult();
+                }
+
+                throw CreateHttpOperationException(HttpStatusCode.Gone);
+            }
+
+            Interlocked.Increment(ref listRequestCount);
+            return Task.FromResult<HttpResponseMessage?>(null);
+        };
+        await clusterHost.StartAsync(cancellation.Token);
+
+        using var informer = new ResourceInformer<V1Pod>(
+            clusterHost.Client,
+            Mock.Of<IHostApplicationLifetime>(),
+            NullLogger<ResourceInformer<V1Pod>>.Instance,
+            timeProvider: timeProvider);
+        var callbackCount = 0;
+        using var registration = informer.Register((ResourceInformerCallback<V1Pod>)((_, _) =>
+        {
+            if (Interlocked.Increment(ref callbackCount) == 2)
+            {
+                relistCallbackStarted.TrySetResult();
+                releaseRelistCallback.Task.GetAwaiter().GetResult();
+            }
+        }));
+        var runTask = informer.RunAsync(cancellation.Token);
+        informer.StartWatching();
+
+        await registration.ReadyAsync(cancellation.Token).DefaultTimeout();
+        await timeProvider.WaitForTimerCountAsync(2, cancellation.Token).DefaultTimeout();
+        timeProvider.FireTimer(1);
+        await relistCallbackStarted.Task.WaitAsync(cancellation.Token).DefaultTimeout();
+
+        try
+        {
+            await Task.Delay(200, TestContext.Current.CancellationToken);
+            Assert.False(secondWatchRequested.Task.IsCompleted);
+        }
+        finally
+        {
+            releaseRelistCallback.TrySetResult();
+        }
+
+        await secondWatchRequested.Task.WaitAsync(cancellation.Token).DefaultTimeout();
+        Assert.Equal(2, listRequestCount);
+
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => runTask);
     }
 
     [Fact]
@@ -2324,6 +2420,63 @@ public class ResourceInformerTests
     }
 
     [Fact]
+    public async Task RegistrationReadinessReportsLocalCallbackFailureWithoutWaitingForOtherRegistrations()
+    {
+        using var cancellation = new CancellationTokenSource(Debugger.IsAttached ? TimeSpan.FromMinutes(5) : TimeSpan.FromSeconds(5));
+        var resources = new[]
+        {
+            new V1Pod
+            {
+                Metadata = new V1ObjectMeta
+                {
+                    Name = "pod",
+                    NamespaceProperty = "default",
+                    ResourceVersion = "1",
+                },
+            },
+        };
+        var blockedCallbackStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseBlockedCallback = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var clusterHost = new TestClusterHostBuilder()
+            .UseInitialResources(resources)
+            .Build();
+        await clusterHost.StartAsync(cancellation.Token);
+
+        using var informer = new ResourceInformer<V1Pod>(
+            clusterHost.Client,
+            Mock.Of<IHostApplicationLifetime>(),
+            NullLogger<ResourceInformer<V1Pod>>.Instance);
+        using var failingRegistration = informer.Register(
+            (ResourceInformerCallback<V1Pod>)((_, _) => throw new InvalidOperationException("initial callback failed")));
+        using var blockedRegistration = informer.Register((ResourceInformerCallback<V1Pod>)((_, _) =>
+        {
+            blockedCallbackStarted.TrySetResult();
+            releaseBlockedCallback.Task.GetAwaiter().GetResult();
+        }));
+
+        var runTask = informer.RunAsync(cancellation.Token);
+        informer.StartWatching();
+
+        try
+        {
+            await blockedCallbackStarted.Task.WaitAsync(cancellation.Token).DefaultTimeout();
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => failingRegistration.ReadyAsync(cancellation.Token).WaitAsync(
+                    TimeSpan.FromSeconds(1),
+                    TestContext.Current.CancellationToken));
+            Assert.Equal("initial callback failed", error.Message);
+            Assert.False(blockedRegistration.ReadyAsync(CancellationToken.None).IsCompleted);
+        }
+        finally
+        {
+            releaseBlockedCallback.TrySetResult();
+            cancellation.Cancel();
+        }
+
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => runTask);
+    }
+
+    [Fact]
     public async Task HttpRequestExceptionDuringWatchDoesNotFaultTheInformer()
     {
         using var cancellation = new CancellationTokenSource(Debugger.IsAttached ? TimeSpan.FromMinutes(5) : TimeSpan.FromSeconds(5));
@@ -3226,32 +3379,28 @@ public class ResourceInformerTests
     }
 
     [Fact]
-    public async Task WatchRetriesIndependentOperationCanceledException()
+    public async Task ListFaultsOnIndependentOperationCanceledException()
     {
-        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
         var timeProvider = new TestTimeProvider();
-        var secondWatchRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var watchRequestCount = 0;
+        var listRequestCount = 0;
         var requestedResourceVersions = new List<string?>();
         using var clusterHost = new TestClusterHostBuilder().Build();
         clusterHost.Cluster.RequestHandler = (request, _) =>
         {
-            if (request.RequestUri!.Query.Contains("watch=true", StringComparison.Ordinal)
-                && !request.RequestUri.Query.Contains("sendInitialEvents=true", StringComparison.Ordinal))
+            var query = request.RequestUri!.Query;
+            if (query.Contains("watch=true", StringComparison.Ordinal))
             {
-                requestedResourceVersions.Add(request.RequestUri.Query
-                    .Split('&', StringSplitOptions.RemoveEmptyEntries)
-                    .Select(part => part.Split('=', 2))
-                    .FirstOrDefault(part => part[0] == "resourceVersion")?.ElementAtOrDefault(1));
-                if (Interlocked.Increment(ref watchRequestCount) == 2)
-                {
-                    secondWatchRequested.TrySetResult();
-                }
-
-                throw new OperationCanceledException("The dependency canceled independently of the informer.");
+                return Task.FromResult<HttpResponseMessage?>(null);
             }
 
-            return Task.FromResult<HttpResponseMessage?>(null);
+            requestedResourceVersions.Add(query
+                .Split('&', StringSplitOptions.RemoveEmptyEntries)
+                .Select(part => part.Split('=', 2))
+                .FirstOrDefault(part => part[0] == "resourceVersion")?.ElementAtOrDefault(1));
+            Interlocked.Increment(ref listRequestCount);
+
+            throw new OperationCanceledException("The dependency canceled independently of the informer.");
         };
         await clusterHost.StartAsync(cancellation.Token);
 
@@ -3263,22 +3412,11 @@ public class ResourceInformerTests
         var runTask = informer.RunAsync(cancellation.Token);
         informer.StartWatching();
 
-        await timeProvider.WaitForTimerCountAsync(2, cancellation.Token).DefaultTimeout();
-        timeProvider.FireTimer(1);
-        await secondWatchRequested.Task.WaitAsync(cancellation.Token).DefaultTimeout();
+        var error = await Assert.ThrowsAsync<OperationCanceledException>(() => runTask);
 
-        Assert.Equal(2, watchRequestCount);
-        Assert.Single(clusterHost.Cluster.ListRequests);
-        Assert.Equal(["0", "0"], requestedResourceVersions);
-
-        cancellation.Cancel();
-        try
-        {
-            await runTask.DefaultTimeout();
-        }
-        catch (OperationCanceledException)
-        {
-        }
+        Assert.Equal("The dependency canceled independently of the informer.", error.Message);
+        Assert.Equal(1, listRequestCount);
+        Assert.Equal(["0"], requestedResourceVersions);
     }
 
     [Fact]
@@ -3580,6 +3718,7 @@ public class ResourceInformerTests
         await timeProvider.WaitForTimerCountAsync(2, cancellation.Token).DefaultTimeout();
         timeProvider.FireTimer(1);
         await secondListRequested.Task.DefaultTimeout();
+        await timeProvider.WaitForTimerCountAsync(3, cancellation.Token).DefaultTimeout();
         timeProvider.FireTimer(2);
         await thirdListRequested.Task.DefaultTimeout();
         await secondWatchRequested.Task.DefaultTimeout();

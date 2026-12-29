@@ -23,7 +23,8 @@ namespace KubernetesClient.Informer.Client;
 /// registration is removed; the informer and other registrations continue. A deletion caused by relisting supplies
 /// the last object observed by this informer, while a watch deletion supplies
 /// the object from the watch event. When a callback is registered after the initial list has completed, the current
-/// cached resources are queued for it as Added notifications before Register returns.
+/// cached resources are queued for it as Added notifications before Register returns. Await its
+/// <see cref="IResourceInformerRegistration.ReadyAsync"/> to observe completed replay delivery.
 /// </remarks>
 public delegate void ResourceInformerCallback<TResource>(WatchEventType eventType, TResource resource) where TResource : class, IKubernetesObject<V1ObjectMeta>;
 
@@ -43,9 +44,9 @@ public interface IResourceInformer<TResource> : IHostedService, IResourceInforme
     /// <summary>
     /// Registers a callback for change notification. A callback registered before the initial list completes
     /// receives that list. A callback registered after the initial list completes receives the current cached
-    /// resources as Added notifications before this method returns, then receives subsequent changes. These
-    /// notifications are delivered asynchronously. The returned registration should be disposed when the receiver
-    /// is ending its work.
+    /// resources as Added notifications before this method returns, then receives subsequent changes. Cached
+    /// notifications are queued asynchronously; await the returned registration's
+    /// <see cref="IResourceInformerRegistration.ReadyAsync"/> before reading callback-populated state.
     /// </summary>
     /// <param name="callback">The delegate that is invoked with each resource notification.</param>
     /// <returns>A registration that should be disposed to end the notifications.</returns>
@@ -96,9 +97,9 @@ public interface IResourceInformer
     /// <summary>
     /// Registers a callback for change notification. A callback registered before the initial list completes
     /// receives that list. A callback registered after the initial list completes receives the current cached
-    /// resources as Added notifications before this method returns, then receives subsequent changes. These
-    /// notifications are delivered asynchronously. The returned registration should be disposed when the receiver
-    /// is ending its work.
+    /// resources as Added notifications before this method returns, then receives subsequent changes. Cached
+    /// notifications are queued asynchronously; await the returned registration's
+    /// <see cref="IResourceInformerRegistration.ReadyAsync"/> before reading callback-populated state.
     /// </summary>
     /// <param name="callback">The delegate that is invoked with each resource notification.</param>
     /// <returns>A registration that should be disposed to end the notifications.</returns>
