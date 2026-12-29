@@ -7,6 +7,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
 using System;
+using System.Reflection;
 using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
@@ -114,6 +115,19 @@ public class BackgroundHostedServiceTests
 
         service.ReleaseRun();
         await service.RunExited.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+    }
+
+    [Fact]
+    public void DisposeToleratesPreviouslyDisposedRunCancellationSource()
+    {
+        using var service = new CancellationIgnoringBackgroundHostedService();
+        var cancellationField = typeof(BackgroundHostedService).GetField(
+            "_runCancellation",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        var cancellation = Assert.IsType<CancellationTokenSource>(cancellationField?.GetValue(service));
+        cancellation.Dispose();
+
+        service.Dispose();
     }
 
     private sealed class CancellationIgnoringBackgroundHostedService : BackgroundHostedService

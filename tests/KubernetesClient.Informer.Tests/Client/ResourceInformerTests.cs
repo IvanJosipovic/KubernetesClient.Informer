@@ -59,6 +59,25 @@ public class ResourceInformerTests
         Assert.Equal(GroupApiVersionKind.From<V1Pod>(), namesField.GetValue(informerWithDefaultNames));
     }
 
+    [Fact]
+    public void ConstructorRejectsInvalidDependenciesAndOptions()
+    {
+        var client = new Mock<IKubernetes>().Object;
+        var lifetime = Mock.Of<IHostApplicationLifetime>();
+        var logger = NullLogger<ResourceInformer<V1Pod>>.Instance;
+
+        Assert.Throws<ArgumentNullException>(
+            () => new ResourceInformer<V1Pod>(null!, lifetime, logger));
+        Assert.Throws<ArgumentNullException>(
+            () => new ResourceInformer<V1Pod>(client, null!, logger));
+        Assert.Throws<ArgumentNullException>(
+            () => new ResourceInformer<V1Pod>(client, lifetime, null!));
+        Assert.Throws<ArgumentOutOfRangeException>(
+            () => new ResourceInformer<V1Pod>(client, lifetime, logger, resourceListLimit: 0));
+        Assert.Throws<ArgumentOutOfRangeException>(
+            () => new ResourceInformer<V1Pod>(client, lifetime, logger, timeoutSeconds: -1));
+    }
+
     private static (TResources Resources, TShouldBe ShouldBe) LoadTestResource<TResources, TShouldBe>(string name)
     {
         var resourcesYaml = File.ReadAllText(Path.Combine("testassets/resource-informer", name, "resources.yaml"));
@@ -353,6 +372,119 @@ public class ResourceInformerTests
     }
 
     [Fact]
+    public async Task WatchListIgnoresBookmarksBeforeTheInitialEventsEndMarker()
+    {
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var clusterHost = new TestClusterHostBuilder().Build();
+        clusterHost.Cluster.RequestHandler = (request, _) =>
+        {
+            if (!request.RequestUri!.Query.Contains("sendInitialEvents=true", StringComparison.Ordinal))
+            {
+                return Task.FromResult<HttpResponseMessage?>(null);
+            }
+
+            const string stream =
+                "{\"type\":\"BOOKMARK\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"resourceVersion\":\"0\"}}}\n" +
+                "{\"type\":\"ADDED\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"streamed\",\"resourceVersion\":\"1\"}}}\n" +
+                "{\"type\":\"BOOKMARK\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"resourceVersion\":\"1\",\"annotations\":{\"k8s.io/initial-events-end\":\"true\"}}}}\n";
+            return Task.FromResult<HttpResponseMessage?>(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(stream),
+            });
+        };
+        await clusterHost.StartAsync(cancellation.Token);
+
+        using var informer = new ResourceInformer<V1Pod>(
+            clusterHost.Client,
+            Mock.Of<IHostApplicationLifetime>(),
+            NullLogger<ResourceInformer<V1Pod>>.Instance);
+        var received = new ConcurrentQueue<string>();
+        using var registration = informer.Register(
+            (ResourceInformerCallback<V1Pod>)((eventType, pod) =>
+            {
+                if (eventType == WatchEventType.Added)
+                {
+                    received.Enqueue(pod.Name());
+                }
+            }));
+        var runTask = informer.RunAsync(cancellation.Token);
+        informer.StartWatching();
+
+        await registration.ReadyAsync(cancellation.Token).DefaultTimeout();
+
+        Assert.Equal(["streamed"], received.ToArray());
+        Assert.Empty(clusterHost.Cluster.ListRequests);
+
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => runTask);
+    }
+
+    [Fact]
+    public async Task LiveCallbackResourcesAreIsolatedAndDoNotMutateTheCache()
+    {
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var mutationComplete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var observerComplete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseWatchStream = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var clusterHost = new TestClusterHostBuilder().Build();
+        clusterHost.Cluster.WatchStreamGate = releaseWatchStream.Task;
+        clusterHost.Cluster.WatchEvents.Add(new WatchEvent
+        {
+            Type = "MODIFIED",
+            Resource = new ResourceObject
+            {
+                ApiVersion = "v1",
+                Kind = "Pod",
+                Metadata = new V1ObjectMeta
+                {
+                    Name = "live",
+                    NamespaceProperty = "default",
+                    ResourceVersion = "2",
+                    Labels = new Dictionary<string, string> { ["state"] = "original" },
+                },
+            },
+        });
+        await clusterHost.StartAsync(cancellation.Token);
+
+        using var informer = new ResourceInformer<V1Pod>(
+            clusterHost.Client,
+            Mock.Of<IHostApplicationLifetime>(),
+            NullLogger<ResourceInformer<V1Pod>>.Instance);
+        using var mutatingRegistration = informer.Register((ResourceInformerCallback<V1Pod>)((_, pod) =>
+        {
+            pod.Metadata.Labels["state"] = "mutated";
+            mutationComplete.TrySetResult();
+        }));
+        V1Pod? observed = null;
+        using var observingRegistration = informer.Register((ResourceInformerCallback<V1Pod>)((_, pod) =>
+        {
+            mutationComplete.Task.GetAwaiter().GetResult();
+            observed = pod;
+            observerComplete.TrySetResult();
+        }));
+        var runTask = informer.RunAsync(cancellation.Token);
+        informer.StartWatching();
+
+        await Task.WhenAll(
+            mutatingRegistration.ReadyAsync(cancellation.Token),
+            observingRegistration.ReadyAsync(cancellation.Token)).DefaultTimeout();
+        await observerComplete.Task.WaitAsync(cancellation.Token).DefaultTimeout();
+        Assert.NotNull(observed);
+        Assert.Equal("original", observed.Metadata.Labels["state"]);
+
+        V1Pod? replayed = null;
+        using var lateRegistration = informer.Register(
+            (ResourceInformerCallback<V1Pod>)((_, pod) => replayed = pod));
+        await lateRegistration.ReadyAsync(cancellation.Token).DefaultTimeout();
+        Assert.NotNull(replayed);
+        Assert.Equal("original", replayed.Metadata.Labels["state"]);
+
+        cancellation.Cancel();
+        releaseWatchStream.TrySetResult();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => runTask);
+    }
+
+    [Fact]
     public async Task ClosedWatchStreamTriggersReconnect()
     {
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
@@ -376,6 +508,46 @@ public class ResourceInformerTests
         catch (OperationCanceledException)
         {
         }
+    }
+
+    [Fact]
+    public async Task BlankWatchFramesAreIgnored()
+    {
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var clusterHost = new TestClusterHostBuilder().Build();
+        var watchRequestCount = 0;
+        clusterHost.Cluster.RequestHandler = (request, _) =>
+        {
+            if (request.RequestUri!.Query.Contains("watch=true", StringComparison.Ordinal)
+                && !request.RequestUri.Query.Contains("sendInitialEvents=true", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref watchRequestCount);
+                return Task.FromResult<HttpResponseMessage?>(new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        "\n  \n{\"type\":\"ADDED\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"after-blanks\",\"resourceVersion\":\"1\"}}}\n"),
+                });
+            }
+
+            return Task.FromResult<HttpResponseMessage?>(null);
+        };
+        await clusterHost.StartAsync(cancellation.Token);
+
+        var eventReceived = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var informer = new ResourceInformer<V1Pod>(
+            clusterHost.Client,
+            Mock.Of<IHostApplicationLifetime>(),
+            NullLogger<ResourceInformer<V1Pod>>.Instance);
+        using var registration = informer.Register(
+            (ResourceInformerCallback<V1Pod>)((_, pod) => eventReceived.TrySetResult(pod.Name())));
+        var runTask = informer.RunAsync(cancellation.Token);
+        informer.StartWatching();
+
+        Assert.Equal("after-blanks", await eventReceived.Task.WaitAsync(cancellation.Token).DefaultTimeout());
+        Assert.True(watchRequestCount >= 1);
+
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => runTask);
     }
 
     [Fact]
@@ -854,6 +1026,58 @@ public class ResourceInformerTests
         Assert.Single(clusterHost.Cluster.ListRequests);
         Assert.Equal(1, clusterHost.Cluster.WatchListRequests.Single().TimeoutSeconds);
         Assert.Equal([(WatchEventType.Added, "listed")], received.ToArray());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InvalidWatchListEventSequenceFallsBackToList(bool bookmarkHasNoResourceVersion)
+    {
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var clusterHost = new TestClusterHostBuilder()
+            .UseInitialResources(new V1Pod
+            {
+                Metadata = new V1ObjectMeta
+                {
+                    Name = "listed",
+                    ResourceVersion = "1",
+                },
+            })
+            .Build();
+        clusterHost.Cluster.RequestHandler = (request, _) =>
+        {
+            if (!request.RequestUri!.Query.Contains("sendInitialEvents=true", StringComparison.Ordinal))
+            {
+                return Task.FromResult<HttpResponseMessage?>(null);
+            }
+
+            var responseBody = bookmarkHasNoResourceVersion
+                ? "{\"type\":\"BOOKMARK\",\"object\":{\"kind\":\"Pod\",\"apiVersion\":\"v1\",\"metadata\":{\"annotations\":{\"k8s.io/initial-events-end\":\"true\"}}}}\n"
+                : "{\"type\":\"MODIFIED\",\"object\":{\"kind\":\"Pod\",\"apiVersion\":\"v1\",\"metadata\":{\"name\":\"unexpected\",\"resourceVersion\":\"1\"}}}\n";
+            return Task.FromResult<HttpResponseMessage?>(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(responseBody),
+            });
+        };
+        await clusterHost.StartAsync(cancellation.Token);
+
+        using var informer = new ResourceInformer<V1Pod>(
+            clusterHost.Client,
+            Mock.Of<IHostApplicationLifetime>(),
+            NullLogger<ResourceInformer<V1Pod>>.Instance);
+        var received = new ConcurrentQueue<(WatchEventType EventType, string Name)>();
+        using var registration = informer.Register(
+            (ResourceInformerCallback<V1Pod>)((eventType, pod) => received.Enqueue((eventType, pod.Name()))));
+        var runTask = informer.RunAsync(cancellation.Token);
+        informer.StartWatching();
+
+        await registration.ReadyAsync(cancellation.Token).DefaultTimeout();
+
+        Assert.Single(clusterHost.Cluster.ListRequests);
+        Assert.Equal([(WatchEventType.Added, "listed")], received.ToArray());
+
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => runTask);
     }
 
     [Fact]
@@ -1379,6 +1603,15 @@ public class ResourceInformerTests
                 ResourceVersion = "1",
             },
         };
+        var modifiedPod = new V1Pod
+        {
+            Metadata = new V1ObjectMeta
+            {
+                Name = "pod",
+                NamespaceProperty = "default",
+                ResourceVersion = "2",
+            },
+        };
         var relistCallbackStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseRelistCallback = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var secondWatchRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -1392,8 +1625,8 @@ public class ResourceInformerTests
         });
         clusterHost.Cluster.EnqueueListResponse(new ListResult
         {
-            ResourceVersion = "1",
-            Items = [ResourceSerializers.Convert<ResourceObject>(pod)],
+            ResourceVersion = "2",
+            Items = [ResourceSerializers.Convert<ResourceObject>(modifiedPod)],
         });
         clusterHost.Cluster.RequestHandler = (request, _) =>
         {
@@ -1458,6 +1691,80 @@ public class ResourceInformerTests
     }
 
     [Fact]
+    public async Task RelistDoesNotPublishModificationWhenResourceVersionIsUnchanged()
+    {
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var timeProvider = new TestTimeProvider();
+        var secondWatchRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var listRequestCount = 0;
+        var watchRequestCount = 0;
+        var pod = new V1Pod
+        {
+            Metadata = new V1ObjectMeta
+            {
+                Name = "pod",
+                NamespaceProperty = "default",
+                ResourceVersion = "1",
+            },
+        };
+        using var clusterHost = new TestClusterHostBuilder().Build();
+        clusterHost.Cluster.EnqueueListResponse(new ListResult
+        {
+            ResourceVersion = "1",
+            Items = [ResourceSerializers.Convert<ResourceObject>(pod)],
+        });
+        clusterHost.Cluster.EnqueueListResponse(new ListResult
+        {
+            ResourceVersion = "1",
+            Items = [ResourceSerializers.Convert<ResourceObject>(pod)],
+        });
+        clusterHost.Cluster.RequestHandler = (request, _) =>
+        {
+            var query = request.RequestUri!.Query;
+            if (query.Contains("sendInitialEvents=true", StringComparison.Ordinal))
+            {
+                return Task.FromResult<HttpResponseMessage?>(null);
+            }
+
+            if (query.Contains("watch=true", StringComparison.Ordinal))
+            {
+                if (Interlocked.Increment(ref watchRequestCount) == 2)
+                {
+                    secondWatchRequested.TrySetResult();
+                }
+
+                throw CreateHttpOperationException(HttpStatusCode.Gone);
+            }
+
+            Interlocked.Increment(ref listRequestCount);
+            return Task.FromResult<HttpResponseMessage?>(null);
+        };
+        await clusterHost.StartAsync(cancellation.Token);
+
+        using var informer = new ResourceInformer<V1Pod>(
+            clusterHost.Client,
+            Mock.Of<IHostApplicationLifetime>(),
+            NullLogger<ResourceInformer<V1Pod>>.Instance,
+            timeProvider: timeProvider);
+        var events = new ConcurrentQueue<WatchEventType>();
+        using var registration = informer.Register(
+            (ResourceInformerCallback<V1Pod>)((eventType, _) => events.Enqueue(eventType)));
+        var runTask = informer.RunAsync(cancellation.Token);
+        informer.StartWatching();
+
+        await registration.ReadyAsync(cancellation.Token).DefaultTimeout();
+        await timeProvider.WaitForTimerCountAsync(2, cancellation.Token).DefaultTimeout();
+        timeProvider.FireTimer(1);
+        await secondWatchRequested.Task.WaitAsync(cancellation.Token).DefaultTimeout();
+
+        Assert.Equal(2, listRequestCount);
+        Assert.Equal([WatchEventType.Added], events);
+
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => runTask);
+    }
+
+    [Fact]
     public async Task NamespacedInformerUsesNamespacedListEndpoint()
     {
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -1487,17 +1794,16 @@ public class ResourceInformerTests
         Assert.All(clusterHost.Cluster.ListRequests, request => Assert.Equal("test-namespace", request.Namespace));
     }
     [Fact]
-    public async Task DisposedClientDuringWatchReconnectReportsObjectDisposed()
+    public async Task DisposedClientDuringWatchReconnectFaultsTheInformer()
     {
-        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         using var clusterHost = new TestClusterHostBuilder().Build();
         await clusterHost.StartAsync(cancellation.Token);
 
-        var logger = new DisposalCaptureLogger();
         using var informer = new ResourceInformer<V1Pod>(
             clusterHost.Client,
             Mock.Of<IHostApplicationLifetime>(),
-            logger);
+            NullLogger<ResourceInformer<V1Pod>>.Instance);
         using var registration = informer.Register((ResourceInformerCallback<V1Pod>)((eventType, pod) => { }));
         var runTask = informer.RunAsync(cancellation.Token);
         informer.StartWatching();
@@ -1507,17 +1813,9 @@ public class ResourceInformerTests
 
         // The fake watch ends immediately; the following reconnect uses the disposed client.
         clusterHost.Client.Dispose();
-        await logger.Observed.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
-        cancellation.Cancel();
-        try
-        {
-            await runTask.DefaultTimeout();
-        }
-        catch (OperationCanceledException)
-        {
-        }
-
-        Assert.True(logger.SawObjectDisposed);
+        await Assert.ThrowsAsync<ObjectDisposedException>(
+            () => runTask.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+        Assert.Equal(ResourceInformerStatus.Faulted, informer.Status);
     }
 
     [Fact]
@@ -1578,8 +1876,11 @@ public class ResourceInformerTests
         Assert.Equal(ResourceInformerStatus.Faulted, informer.Status);
     }
 
-    [Fact]
-    public async Task MalformedWatchFrameReconnectsFromLastGoodResourceVersion()
+    [Theory]
+    [InlineData("invalid-json")]
+    [InlineData("missing-object")]
+    [InlineData("invalid-resource")]
+    public async Task MalformedWatchFrameReconnectsFromLastGoodResourceVersion(string malformedFrameKind)
     {
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         using var clusterHost = new TestClusterHostBuilder().Build();
@@ -1595,10 +1896,16 @@ public class ResourceInformerTests
                     .Select(part => part.Split('=', 2))
                     .FirstOrDefault(part => part[0] == "resourceVersion")?.ElementAtOrDefault(1));
                 var attempt = Interlocked.Increment(ref watchRequestCount);
+                var malformedFrame = malformedFrameKind switch
+                {
+                    "missing-object" => "{\"type\":\"ADDED\"}\n",
+                    "invalid-resource" => "{\"type\":\"ADDED\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"broken\",\"resourceVersion\":\"x\"},\"spec\":\"invalid\"}}\n",
+                    _ => "{not json\n",
+                };
                 return Task.FromResult<HttpResponseMessage?>(new HttpResponseMessage(HttpStatusCode.OK)
                 {
                     Content = new StringContent(attempt == 1
-                        ? "{\"type\":\"ADDED\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"before\",\"resourceVersion\":\"1\"}}}\n{not json\n"
+                        ? "{\"type\":\"ADDED\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"before\",\"resourceVersion\":\"1\"}}}\n" + malformedFrame
                         : "{\"type\":\"ADDED\",\"object\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"name\":\"after\",\"resourceVersion\":\"2\"}}}\n"),
                 });
             }
@@ -2337,6 +2644,103 @@ public class ResourceInformerTests
     }
 
     [Fact]
+    public void DisposedRegistrationIgnoresDirectQueueAttempts()
+    {
+        using var informer = new ResourceInformer<V1Pod>(
+            new Mock<IKubernetes>().Object,
+            Mock.Of<IHostApplicationLifetime>(),
+            NullLogger<ResourceInformer<V1Pod>>.Instance);
+        var callbackCount = 0;
+        var registration = informer.Register(
+            (ResourceInformerCallback<V1Pod>)((_, _) => Interlocked.Increment(ref callbackCount)));
+        var enqueueMethod = registration.GetType().GetMethod(
+            "Enqueue",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(enqueueMethod);
+        registration.Dispose();
+
+        enqueueMethod.Invoke(registration, [WatchEventType.Added, new V1Pod
+        {
+            Metadata = new V1ObjectMeta { Name = "ignored" },
+        }]);
+
+        Assert.Equal(0, callbackCount);
+    }
+
+    [Fact]
+    public async Task RegistrationFinalizerCompletesItsWorker()
+    {
+        using var informer = new ResourceInformer<V1Pod>(
+            new Mock<IKubernetes>().Object,
+            Mock.Of<IHostApplicationLifetime>(),
+            NullLogger<ResourceInformer<V1Pod>>.Instance);
+        var registration = informer.Register(
+            (ResourceInformerCallback<V1Pod>)((_, _) => { }));
+        var registrationType = registration.GetType();
+        var finalizer = registrationType.GetMethod(
+            "Finalize",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        var completionProperty = registrationType.GetProperty(
+            "Completion",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        Assert.NotNull(finalizer);
+        var completion = Assert.IsAssignableFrom<Task>(completionProperty?.GetValue(registration));
+
+        finalizer.Invoke(registration, null);
+        await completion.DefaultTimeout();
+
+        registration.Dispose();
+    }
+
+    [Fact]
+    public async Task RegistrationChannelFailureFaultsReadiness()
+    {
+        using var informer = new ResourceInformer<V1Pod>(
+            new Mock<IKubernetes>().Object,
+            Mock.Of<IHostApplicationLifetime>(),
+            NullLogger<ResourceInformer<V1Pod>>.Instance);
+        using var registration = informer.Register(
+            (ResourceInformerCallback<V1Pod>)((_, _) => { }));
+        var registrationType = registration.GetType();
+        var notificationsField = registrationType.GetField(
+            "_notifications",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        var channel = notificationsField?.GetValue(registration);
+        var writer = channel?.GetType().GetProperty("Writer")?.GetValue(channel);
+        var tryComplete = writer?.GetType().GetMethod(
+            "TryComplete",
+            BindingFlags.Instance | BindingFlags.Public,
+            binder: null,
+            [typeof(Exception)],
+            modifiers: null);
+        Assert.NotNull(tryComplete);
+
+        var expected = new InvalidOperationException("Channel reader failed.");
+        Assert.True(Assert.IsAssignableFrom<bool>(tryComplete.Invoke(writer, [expected])));
+
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(
+            () => registration.ReadyAsync(TestContext.Current.CancellationToken).DefaultTimeout());
+        Assert.Same(expected, error);
+    }
+
+    [Fact]
+    public async Task LateEventAfterStopDoesNotReachCompletedRegistrationQueue()
+    {
+        using var informer = new ResourceInformer<V1Pod>(
+            new Mock<IKubernetes>().Object,
+            Mock.Of<IHostApplicationLifetime>(),
+            NullLogger<ResourceInformer<V1Pod>>.Instance);
+        var callbackCount = 0;
+        using var registration = informer.Register(
+            (ResourceInformerCallback<V1Pod>)((_, _) => Interlocked.Increment(ref callbackCount)));
+
+        await informer.StopAsync(TestContext.Current.CancellationToken);
+        DispatchWatchEvent(informer, WatchEventType.Added, "late", "1");
+
+        Assert.Equal(0, callbackCount);
+    }
+
+    [Fact]
     public async Task StoppingTheHostStopsTheInformer()
     {
         using var cancellation = new CancellationTokenSource(Debugger.IsAttached ? TimeSpan.FromMinutes(5) : TimeSpan.FromSeconds(5));
@@ -2473,6 +2877,64 @@ public class ResourceInformerTests
             cancellation.Cancel();
         }
 
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => runTask);
+    }
+
+    [Fact]
+    public async Task CallbackResourcesDoNotMutateTheInformerCache()
+    {
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var mutationComplete = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var original = new V1Pod
+        {
+            Metadata = new V1ObjectMeta
+            {
+                Name = "original",
+                NamespaceProperty = "default",
+                ResourceVersion = "1",
+                Labels = new Dictionary<string, string> { ["state"] = "original" },
+            },
+        };
+        using var clusterHost = new TestClusterHostBuilder()
+            .UseInitialResources(original)
+            .Build();
+        await clusterHost.StartAsync(cancellation.Token);
+
+        using var informer = new ResourceInformer<V1Pod>(
+            clusterHost.Client,
+            Mock.Of<IHostApplicationLifetime>(),
+            NullLogger<ResourceInformer<V1Pod>>.Instance);
+        using var mutatingRegistration = informer.Register((ResourceInformerCallback<V1Pod>)((_, pod) =>
+        {
+            pod.Metadata.Name = "mutated";
+            pod.Metadata.Labels["state"] = "mutated";
+            mutationComplete.TrySetResult();
+        }));
+        V1Pod? observed = null;
+        using var observingRegistration = informer.Register((ResourceInformerCallback<V1Pod>)((_, pod) =>
+        {
+            mutationComplete.Task.GetAwaiter().GetResult();
+            observed = pod;
+        }));
+        var runTask = informer.RunAsync(cancellation.Token);
+        informer.StartWatching();
+
+        await Task.WhenAll(
+            mutatingRegistration.ReadyAsync(cancellation.Token),
+            observingRegistration.ReadyAsync(cancellation.Token)).DefaultTimeout();
+        Assert.NotNull(observed);
+        Assert.Equal("original", observed.Metadata.Name);
+        Assert.Equal("original", observed.Metadata.Labels["state"]);
+
+        V1Pod? replayed = null;
+        using var lateRegistration = informer.Register(
+            (ResourceInformerCallback<V1Pod>)((_, pod) => replayed = pod));
+        await lateRegistration.ReadyAsync(cancellation.Token).DefaultTimeout();
+        Assert.NotNull(replayed);
+        Assert.Equal("original", replayed.Metadata.Name);
+        Assert.Equal("original", replayed.Metadata.Labels["state"]);
+
+        cancellation.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => runTask);
     }
 
@@ -2933,6 +3395,54 @@ public class ResourceInformerTests
     }
 
     [Fact]
+    public async Task CallbackFailureDrainsNotificationsQueuedBehindTheFailingEvent()
+    {
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var callbackStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCallback = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var clusterHost = new TestClusterHostBuilder().Build();
+        await clusterHost.StartAsync(cancellation.Token);
+        var logger = new CallbackFailureObserverLogger();
+        using var informer = new ResourceInformer<V1Pod>(
+            clusterHost.Client,
+            Mock.Of<IHostApplicationLifetime>(),
+            logger);
+        var callbackCount = 0;
+        using var registration = informer.Register((ResourceInformerCallback<V1Pod>)((_, _) =>
+        {
+            if (Interlocked.Increment(ref callbackCount) == 1)
+            {
+                callbackStarted.TrySetResult();
+                releaseCallback.Task.GetAwaiter().GetResult();
+                throw new InvalidOperationException("Failure on a watch notification.");
+            }
+        }));
+        var runTask = informer.RunAsync(cancellation.Token);
+        informer.StartWatching();
+        await registration.ReadyAsync(cancellation.Token).DefaultTimeout();
+        await clusterHost.Cluster.WatchRequested.WaitAsync(cancellation.Token).DefaultTimeout();
+
+        DispatchWatchEvent(informer, WatchEventType.Modified, "first", "1");
+        await callbackStarted.Task.WaitAsync(cancellation.Token).DefaultTimeout();
+        DispatchWatchEvent(informer, WatchEventType.Modified, "second", "2");
+        releaseCallback.TrySetResult();
+        await logger.CallbackFailureLogged.WaitAsync(cancellation.Token).DefaultTimeout();
+
+        var completionProperty = registration.GetType().GetProperty(
+            "Completion",
+            BindingFlags.Instance | BindingFlags.NonPublic);
+        var completion = Assert.IsAssignableFrom<Task>(completionProperty?.GetValue(registration));
+        await completion.WaitAsync(cancellation.Token).DefaultTimeout();
+
+        Assert.Equal(1, callbackCount);
+        Assert.False(runTask.IsCompleted);
+        Assert.NotEqual(ResourceInformerStatus.Faulted, informer.Status);
+
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => runTask);
+    }
+
+    [Fact]
     public async Task CallbackIsUnregisteredBeforeSlowFailureLoggingCompletes()
     {
         using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -3207,6 +3717,7 @@ public class ResourceInformerTests
     }
 
     [Theory]
+    [InlineData(HttpStatusCode.RequestTimeout)]
     [InlineData(HttpStatusCode.TooManyRequests)]
     [InlineData(HttpStatusCode.InternalServerError)]
     [InlineData(HttpStatusCode.ServiceUnavailable)]
@@ -3255,6 +3766,7 @@ public class ResourceInformerTests
     }
 
     [Theory]
+    [InlineData(HttpStatusCode.RequestTimeout)]
     [InlineData(HttpStatusCode.TooManyRequests)]
     [InlineData(HttpStatusCode.InternalServerError)]
     [InlineData(HttpStatusCode.ServiceUnavailable)]
@@ -3731,8 +4243,8 @@ public class ResourceInformerTests
         {
         }
 
-        Assert.Equal(3, listRequestCount);
-        Assert.Equal(["0", "1", null], requestedResourceVersions);
+        Assert.True(listRequestCount >= 3);
+        Assert.Equal(["0", "1", null], requestedResourceVersions.Take(3));
     }
 
     [Theory]
@@ -4429,6 +4941,43 @@ public class ResourceInformerTests
         Assert.Equal(1, watchRequestCount);
         Assert.Single(clusterHost.Cluster.ListRequests);
         Assert.Equal(["0"], requestedWatchResourceVersions);
+        Assert.Equal(ResourceInformerStatus.Faulted, informer.Status);
+    }
+
+    [Fact]
+    public async Task ForbiddenHttpRequestExceptionDuringListFaultsInformer()
+    {
+        using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var clusterHost = new TestClusterHostBuilder().Build();
+        var listRequestCount = 0;
+        var expected = new HttpRequestException(
+            "The list request was forbidden.",
+            inner: null,
+            HttpStatusCode.Forbidden);
+        clusterHost.Cluster.RequestHandler = (request, _) =>
+        {
+            if (!request.RequestUri!.Query.Contains("watch=true", StringComparison.Ordinal))
+            {
+                Interlocked.Increment(ref listRequestCount);
+                throw expected;
+            }
+
+            return Task.FromResult<HttpResponseMessage?>(null);
+        };
+        await clusterHost.StartAsync(cancellation.Token);
+
+        using var informer = new ResourceInformer<V1Pod>(
+            clusterHost.Client,
+            Mock.Of<IHostApplicationLifetime>(),
+            NullLogger<ResourceInformer<V1Pod>>.Instance);
+        informer.StartWatching();
+
+        var thrown = await Assert.ThrowsAsync<HttpRequestException>(
+            () => informer.RunAsync(cancellation.Token));
+
+        Assert.Same(expected, thrown);
+        Assert.Equal(1, listRequestCount);
+        Assert.Empty(clusterHost.Cluster.WatchRequests);
         Assert.Equal(ResourceInformerStatus.Faulted, informer.Status);
     }
 

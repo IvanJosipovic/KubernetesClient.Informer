@@ -1,6 +1,7 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
+using k8s;
 using k8s.Models;
 using System.Collections.Generic;
 using Xunit;
@@ -107,5 +108,40 @@ public class NamespacedNameTests
 
         Assert.Equal("the-name", nn.Name);
         Assert.Null(nn.Namespace);
+    }
+
+    [Theory]
+    [InlineData(false, "the-namespace")]
+    [InlineData(true, null)]
+    public void OwnerReferenceUsesNamespaceUnlessResourceIsClusterScoped(bool clusterScoped, string? expectedNamespace)
+    {
+        var metadata = new V1ObjectMeta { NamespaceProperty = "the-namespace" };
+        var owner = new V1OwnerReference { Name = "owner" };
+
+        var name = NamespacedName.From(metadata, owner, clusterScoped);
+
+        Assert.Equal(expectedNamespace, name.Namespace);
+        Assert.Equal("owner", name.Name);
+    }
+
+    [Fact]
+    public void FromRejectsNullValues()
+    {
+        Assert.Throws<ArgumentNullException>(() => NamespacedName.From((IKubernetesObject<V1ObjectMeta>)null!));
+        Assert.Throws<ArgumentNullException>(() => NamespacedName.From(null!, new V1OwnerReference()));
+        Assert.Throws<ArgumentNullException>(() => NamespacedName.From(new V1ObjectMeta(), null!));
+    }
+
+    [Fact]
+    public void ObjectEqualityHashCodeAndStringRepresentationAreConsistent()
+    {
+        var first = new NamespacedName("namespace", "name");
+        var same = new NamespacedName("namespace", "name");
+
+        Assert.True(first.Equals((object)same));
+        Assert.False(first.Equals("namespace/name"));
+        Assert.Equal(first.GetHashCode(), same.GetHashCode());
+        Assert.Equal("namespace/name", first.ToString());
+        Assert.Equal("/name", new NamespacedName("name").ToString());
     }
 }

@@ -135,7 +135,7 @@ public abstract class BackgroundHostedService : IHostedService, IDisposable
     /// </summary>
     /// <param name="cancellationToken">Indicates that the shutdown process should no longer be graceful.</param>
     /// <returns>A <see cref="Task" /> representing the result of the asynchronous operation.</returns>
-    public async Task StopAsync(CancellationToken cancellationToken)
+    public virtual async Task StopAsync(CancellationToken cancellationToken)
     {
         try
         {

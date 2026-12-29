@@ -35,4 +35,27 @@ public class LimitTests
 
         Assert.Equal(TimeSpan.FromSeconds(durationSeconds), durationFromTokens);
     }
+
+    [Fact]
+    public void EqualityHashCodeAndOperatorsUseTheRate()
+    {
+        var first = new Limit(10);
+        var same = new Limit(10);
+        var different = new Limit(20);
+
+        Assert.True(first == same);
+        Assert.False(first != same);
+        Assert.True(first.Equals((object)same));
+        Assert.False(first.Equals(new object()));
+        Assert.Equal(first.GetHashCode(), same.GetHashCode());
+        Assert.NotEqual(first, different);
+    }
+
+    [Fact]
+    public void MaxAndZeroLimitsConvertDurationsConsistently()
+    {
+        Assert.Equal(0, new Limit(0).TokensFromDuration(TimeSpan.FromDays(1)));
+        Assert.Equal(double.PositiveInfinity, Limit.Max.TokensFromDuration(TimeSpan.FromSeconds(2)));
+        Assert.Equal(TimeSpan.Zero, Limit.Max.DurationFromTokens(10));
+    }
 }

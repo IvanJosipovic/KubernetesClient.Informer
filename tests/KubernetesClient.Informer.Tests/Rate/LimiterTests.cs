@@ -210,6 +210,67 @@ public class LimiterTests
         await waits[2];
     }
 
+    [Fact]
+    public void InfiniteLimitIgnoresBurst()
+    {
+        var limiter = new Limiter(Limit.Max, burst: 1, new TestTimeProvider(_startTime));
+
+        Assert.True(limiter.AllowN(_startTime, 100));
+        Assert.True(limiter.Reserve(_startTime, 100).Ok);
+    }
+
+    [Fact]
+    public void ReservationAboveBurstIsRejectedWithoutConsumingTokens()
+    {
+        var timeProvider = new TestTimeProvider(_startTime);
+        var limiter = new Limiter(new Limit(10), burst: 2, timeProvider);
+
+        var rejected = limiter.Reserve(_startTime, 3);
+
+        Assert.False(rejected.Ok);
+        Assert.True(limiter.AllowN(_startTime, 2));
+        Assert.False(limiter.AllowN(_startTime, 1));
+    }
+
+    [Fact]
+    public async Task WaitAsyncRejectsCountsAboveBurstAndPreCanceledTokens()
+    {
+        var limiter = new Limiter(new Limit(10), burst: 2, new TestTimeProvider(_startTime));
+
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(
+            () => limiter.WaitAsync(3, TestContext.Current.CancellationToken));
+
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(
+            () => limiter.WaitAsync(cancellation.Token));
+    }
+
+    [Fact]
+    public void RefillIsCappedAtBurst()
+    {
+        var timeProvider = new TestTimeProvider(_startTime);
+        var limiter = new Limiter(new Limit(10), burst: 2, timeProvider);
+
+        Assert.True(limiter.AllowN(_startTime, 2));
+        timeProvider.Advance(TimeSpan.FromHours(1));
+        Assert.True(limiter.AllowN(timeProvider.GetUtcNow(), 2));
+        Assert.False(limiter.Allow());
+    }
+
+    [Fact]
+    public void EarlierObservationTimeDoesNotProduceAContradictoryReservation()
+    {
+        var timeProvider = new TestTimeProvider(_startTime);
+        var limiter = new Limiter(new Limit(10), burst: 1, timeProvider);
+
+        Assert.True(limiter.Allow());
+        var reservation = limiter.Reserve(_startTime.AddSeconds(-1), 1);
+
+        Assert.True(reservation.Ok);
+        Assert.Equal(TimeSpan.FromMilliseconds(100), reservation.DelayFrom(_startTime.AddSeconds(-1)));
+    }
+
     private static async Task ConsumeBurstAndWaitForRefillAsync(
         Limiter limiter,
         TestTimeProvider timeProvider,
