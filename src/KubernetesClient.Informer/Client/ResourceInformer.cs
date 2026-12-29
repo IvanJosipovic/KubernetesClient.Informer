@@ -46,7 +46,6 @@ public partial class ResourceInformer<TResource> : BackgroundHostedService, INot
     private ImmutableList<Registration> _registrations = [];
     private Dictionary<NamespacedName, TResource> _cache = [];
     private string? _lastResourceVersion;
-    private readonly string? _namespace;
     private readonly TimeProvider _timeProvider;
     private int _status = (int)ResourceInformerStatus.NotStarted;
     private int? _timeoutSeconds;
@@ -62,6 +61,9 @@ public partial class ResourceInformer<TResource> : BackgroundHostedService, INot
     /// Occurs when a property value changes.
     /// </summary>
     public event PropertyChangedEventHandler? PropertyChanged;
+
+    /// <inheritdoc/>
+    public string? Namespace { get; }
 
     /// <inheritdoc/>
     public ResourceInformerStatus Status
@@ -107,7 +109,7 @@ public partial class ResourceInformer<TResource> : BackgroundHostedService, INot
 
         Client = client;
         _selector = selector;
-        _namespace = @namespace;
+        Namespace = @namespace;
         _groupApiVersionKind = groupApiVersionKind ?? GroupApiVersionKind.From<TResource>();
         _timeoutSeconds = timeoutSeconds;
         _resourceListLimit = resourceListLimit;
@@ -959,7 +961,7 @@ public partial class ResourceInformer<TResource> : BackgroundHostedService, INot
     private Task<HttpOperationResponse<TResponse>> CreateResponseAsync<TResponse>(bool? watch, int? limit, bool? allowWatchBookmarks, string? continueParameter, string? resourceVersion, CancellationToken cancellationToken)
         where TResponse : class
     {
-        if (string.IsNullOrEmpty(_namespace))
+        if (string.IsNullOrEmpty(Namespace))
         {
             return Client.CustomObjects.ListClusterCustomObjectWithHttpMessagesAsync<TResponse>(
                 _groupApiVersionKind.Group,
@@ -978,7 +980,7 @@ public partial class ResourceInformer<TResource> : BackgroundHostedService, INot
         return Client.CustomObjects.ListNamespacedCustomObjectWithHttpMessagesAsync<TResponse>(
             _groupApiVersionKind.Group,
             _groupApiVersionKind.ApiVersion,
-            _namespace,
+            Namespace,
             _groupApiVersionKind.PluralName,
             allowWatchBookmarks: allowWatchBookmarks,
             continueParameter: continueParameter,
@@ -1013,9 +1015,9 @@ public partial class ResourceInformer<TResource> : BackgroundHostedService, INot
         }
 
         path.Append(Uri.EscapeDataString(_groupApiVersionKind.ApiVersion));
-        if (!string.IsNullOrEmpty(_namespace))
+        if (!string.IsNullOrEmpty(Namespace))
         {
-            path.Append("/namespaces/").Append(Uri.EscapeDataString(_namespace));
+            path.Append("/namespaces/").Append(Uri.EscapeDataString(Namespace));
         }
 
         path.Append('/').Append(Uri.EscapeDataString(_groupApiVersionKind.PluralName));
@@ -1124,9 +1126,9 @@ public partial class ResourceInformer<TResource> : BackgroundHostedService, INot
         }
 
         path.Append(Uri.EscapeDataString(_groupApiVersionKind.ApiVersion));
-        if (!string.IsNullOrEmpty(_namespace))
+        if (!string.IsNullOrEmpty(Namespace))
         {
-            path.Append("/namespaces/").Append(Uri.EscapeDataString(_namespace));
+            path.Append("/namespaces/").Append(Uri.EscapeDataString(Namespace));
         }
 
         path.Append('/').Append(Uri.EscapeDataString(_groupApiVersionKind.PluralName));
@@ -1473,7 +1475,7 @@ public partial class ResourceInformer<TResource> : BackgroundHostedService, INot
         activity?.SetTag("k8s.version", _groupApiVersionKind.ApiVersion);
         activity?.SetTag("k8s.resource.kind", _groupApiVersionKind.Kind);
         activity?.SetTag("k8s.resource.plural", _groupApiVersionKind.PluralName);
-        activity?.SetTag("k8s.namespace.name", _namespace);
+        activity?.SetTag("k8s.namespace.name", Namespace);
     }
 
     private static void EnqueueInitialCallbacks(ImmutableList<Registration> registrations, WatchEventType eventType, TResource resource)
